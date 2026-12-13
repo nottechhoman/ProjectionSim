@@ -19,11 +19,14 @@ import { ScreenTextureBaker, SCREEN_TEXTURE_MAX, type BakeSurface } from '../map
 import { activeTrack, createShow } from '../mapping/model';
 import { mappingVisibleTo } from '../mapping/sample';
 import { applyUvAtlas, uvReportForMeshes, type UvReport } from '../mapping/uvAtlas';
-import { evaluate, type LiveLayer } from '../playback/evaluate';
+import { evaluateFrame, type LiveLayer } from '../playback/evaluate';
+import { isStopped, objectsAt, positionPath, type ResolvedTransform } from '../playback/objectAnimation';
 import { transport } from '../playback/clock';
 import { transportStep, type PlayMode } from '../playback/showControl';
 import { MediaSync } from '../playback/mediaSync';
 import { ProjectorFeedPass, type FeedKind } from '../projection/ProjectorFeedPass';
+import { GridWarpMaps } from '../projection/GridWarpMaps';
+import { gridLinePolylines } from '../warp/gridWarp';
 import { outputWindows } from '../output/outputWindows';
 import { getProjectorWorldMatrix } from '../optics/projectorWorldMatrix';
 import { DepthPass } from '../visibility/DepthPass';
@@ -82,6 +85,12 @@ export interface SceneEngineCallbacks {
   onWebglStatus?: (available: boolean) => void;
   onSelect?: (id: string) => void;
   onTransformChange?: (id: string, patch: { position?: Transform['position']; quaternion?: Transform['quaternion'] }) => void;
+  /** v10: gizmo drag on an object that is showing its animation (auto-key decides what happens). */
+  onAnimatedTransformChange?: (
+    id: string,
+    patch: { position: Transform['position']; quaternion: Transform['quaternion'] },
+    mode: 'translate' | 'rotate' | 'scale',
+  ) => void;
   onMeasurePoint?: (point: { x: number; y: number; z: number }) => void;
   onHistoryCheckpoint?: () => void;
   onRasterPreview?: () => void;
@@ -337,6 +346,8 @@ export class SceneEngine {
   private syncRevision = 0;
   private lastContentKey = '';
   private readonly feedPass = new ProjectorFeedPass();
+  /** v10: grid warp inverse maps, created with the renderer. */
+  private gridMaps: GridWarpMaps | null = null;
   private blendSettings: BlendSettings = DEFAULT_BLEND_SETTINGS;
   private previzSettings: PrevizSettings = DEFAULT_PREVIZ_SETTINGS;
   private lastFrameAt = 0;
@@ -353,8 +364,20 @@ export class SceneEngine {
   >();
   private maxOverlap = 1;
   private rasterPreviewPanelVisible = false;
+  /** v10: Studio → Warp tab is open (grid overlays, live previews for the editor). */
+  private warpEditorOpen = false;
   private rasterPreviewWasVisible = false;
   private sceneObjects: SceneObject[] = [];
+  /** v10: objects currently showing their animated transform (not their static one). */
+  private animatedIds = new Set<string>();
+  /** v10: signature of the applied animated transforms (re-renders content feeds when it changes). */
+  private animSignature = '';
+  /** v10: footprints were last drawn for animated (true) or static (false) objects. */
+  private footprintsAnimated = false;
+  private selectedObjectId: string | null = null;
+  private showObjectPath = false;
+  private pathLine: THREE.Line | null = null;
+  private pathKey = '';
   private animationId: number | null = null;
   private disposed = false;
   private currentViewPreset: ViewPreset = 'persp';
@@ -386,6 +409,7 @@ export class SceneEngine {
     sceneBox: () => this.stageBounds(),
     projectors: () => this.lastProjectors,
     feedCanvas: (id) => this.feedPass.getCanvas(id),
+    warpOverlay: (id) => this.warpOverlay(id),
     pick: (ndc, camera) => this.pickAt(ndc, camera),
   });
 
@@ -690,6 +714,12 @@ export class SceneEngine {
 
     this.syncSceneObjects(state.sceneObjects, this.gizmoDragging);
     this.sceneObjects = state.sceneObjects;
+    this.selectedObjectId = state.selectedObjectId;
+    this.showObjectPath = state.showObjectPath;
+    // Syncs draw static footprints; the next frame redraws animated ones if needed.
+    // (Animated transforms are re-applied every frame; animatedIds stays so a gizmo
+    // event between a sync and the next frame never writes an animated pose as static.)
+    this.footprintsAnimated = false;
     this.materialPreviewMode = state.materialPreviewMode;
     this.projectionCompositeMode = state.projectionCompositeMode;
     this.show = state.show;
@@ -697,6 +727,7 @@ export class SceneEngine {
     this.showProjectionBeam = state.showProjectionBeam;
     this.calculationTargetId = state.calculationTargetId;
     this.rasterPreviewPanelVisible = state.rasterPreviewPanelVisible;
+    this.warpEditorOpen = state.uvEditorPanelVisible && state.studioTab === 'warp';
     this.blendSettings = state.blendSettings;
     this.previzSettings = state.previzSettings;
     this.maxOverlap = state.blendAnalysis?.maxOverlap ?? Math.min(2, state.projectors.filter((p) => p.enabled).length);
@@ -706,6 +737,7 @@ export class SceneEngine {
       state.sceneObjects,
       this.gizmoDragging,
     );
+    this.syncObjectPath();
     // After objects and projectors are synced, so a new scene (stage preset) frames itself.
     if (state.frameAllRequest !== this.handledFrameAllRequest) {
       this.handledFrameAllRequest = state.frameAllRequest;
@@ -905,6 +937,12 @@ export class SceneEngine {
     const id = obj.userData.id as string | undefined;
     if (!id) return;
 
+    if (this.animatedIds.has(id)) {
+      // The object shows its animation, not its static transform: never write the
+      // animated pose back as static. Only a drag counts (auto-key may key it).
+      if (this.gizmoDragging) this.callbacks.onAnimatedTransformChange?.(id, payload, this.currentTransformMode);
+      return;
+    }
     this.callbacks.onTransformChange?.(id, payload);
   }
 
@@ -1226,6 +1264,7 @@ export class SceneEngine {
     skipTransforms = false,
   ): void {
     this.allProjectors = projectors;
+    this.gridMaps?.prune(projectors);
     this.selectedProjectorId = selectedProjectorId;
     const enabled = projectors.filter((p) => p.enabled);
     this.activeProjectors = enabled;
@@ -1370,7 +1409,16 @@ export class SceneEngine {
     }
     const t = transport.time();
     this.lastPlayhead = t;
-    this.liveLayers = evaluate(track, t, (id) => mediaTextureCache.get(id)?.video?.duration ?? null, this.show.fps);
+    const frame = evaluateFrame(
+      track,
+      t,
+      isStopped(transport.playing, t) ? [] : this.sceneObjects,
+      (id) => mediaTextureCache.get(id)?.video?.duration ?? null,
+      this.show.fps,
+    );
+    this.liveLayers = frame.layers;
+    if (this.applyObjectAnimation(frame.objects)) this.editorScene.updateMatrixWorld(true);
+    this.syncAnimatedFootprints(track, t);
     this.mediaSync.setTime(t);
     // Pre-roll the next play() only when videos are involved.
     transport.prerollMs = track.layers.some((l) => l.enabled && l.media.kind === 'video') ? this.mediaSync.startupMs : 0;
@@ -1407,6 +1455,7 @@ export class SceneEngine {
           this.materialPreviewMode === 'projectionUv',
           this.materialPreviewMode === 'falloff',
           this.feedTexturesFor(projectorsToRender.slice(0, 4)),
+          this.gridTexturesFor(projectorsToRender.slice(0, 4)),
         );
         applyAdvancedBlendUniforms(
           this.multiProjectiveMaterial,
@@ -1450,6 +1499,94 @@ export class SceneEngine {
     this.renderOutputWindows();
 
     this.callbacks.onFrameTime?.(performance.now() - frameStart);
+  }
+
+  /**
+   * v10: put animated transforms on the object meshes (and static ones back on
+   * objects that stopped animating). The object being dragged with the gizmo is left
+   * alone. Returns true when any mesh moved.
+   */
+  private applyObjectAnimation(resolved: Map<string, ResolvedTransform>): boolean {
+    let changed = false;
+    const dragged = this.gizmoDragging ? (this.transformControls?.object?.userData.id as string | undefined) : undefined;
+    for (const id of this.animatedIds) {
+      if (resolved.has(id)) continue;
+      const obj = this.sceneObjects.find((o) => o.id === id);
+      const mesh = this.objectMeshes.get(id);
+      if (obj && mesh) {
+        mesh.position.set(obj.transform.position.x, obj.transform.position.y, obj.transform.position.z);
+        mesh.quaternion.set(...obj.transform.quaternion);
+        mesh.scale.setScalar(obj.type === 'model' ? (obj.modelScale ?? 1) : 1);
+      }
+      this.animatedIds.delete(id);
+      changed = true;
+    }
+    const sig: string[] = [];
+    for (const [id, r] of resolved) {
+      const mesh = this.objectMeshes.get(id);
+      if (!mesh) continue;
+      this.animatedIds.add(id);
+      sig.push(`${id}:${r.position.x.toFixed(4)},${r.position.y.toFixed(4)},${r.position.z.toFixed(4)},${r.quaternion.map((q) => q.toFixed(5)).join(',')},${r.scale.x.toFixed(4)},${r.scale.y.toFixed(4)},${r.scale.z.toFixed(4)}`);
+      if (id === dragged) continue;
+      const base = this.sceneObjects.find((o) => o.id === id);
+      const k = base?.type === 'model' ? (base.modelScale ?? 1) : 1;
+      mesh.position.set(r.position.x, r.position.y, r.position.z);
+      mesh.quaternion.set(...r.quaternion);
+      mesh.scale.set(r.scale.x * k, r.scale.y * k, r.scale.z * k);
+      changed = true;
+    }
+    const signature = sig.join('|');
+    if (signature !== this.animSignature) {
+      this.animSignature = signature;
+      changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * v10: footprint outlines and beam helpers follow an animated calculation target
+   * (cheap: a few rays per projector). Static footprints come back when stopped.
+   */
+  private syncAnimatedFootprints(track: ReturnType<typeof activeTrack>, t: number): void {
+    const targetAnimated = this.calculationTargetId !== null && this.animatedIds.has(this.calculationTargetId);
+    if (!targetAnimated && !this.footprintsAnimated) return;
+    const objects = targetAnimated ? objectsAt(track, this.sceneObjects, t, transport.playing) : this.sceneObjects;
+    this.syncProjectors(this.allProjectors, this.selectedProjectorId, objects, true);
+    this.footprintsAnimated = targetAnimated;
+  }
+
+  /** v10 "Show path": the selected object's position keys as a line in the 3D view. */
+  private syncObjectPath(): void {
+    const id = this.showObjectPath ? this.selectedObjectId : null;
+    const track = activeTrack(this.show);
+    const anim = id ? track.objectAnimations?.[id] : undefined;
+    const pts = id ? positionPath(anim, track.durationSec) : [];
+    const key = pts.length ? `${id}:${JSON.stringify(anim?.position)}:${track.durationSec}` : '';
+    if (key === this.pathKey) return;
+    this.pathKey = key;
+    if (this.pathLine) {
+      this.helpersGroup.remove(this.pathLine);
+      this.pathLine.traverse((o) => {
+        const m = o as THREE.Line | THREE.Points;
+        m.geometry?.dispose();
+        (m.material as THREE.Material | undefined)?.dispose();
+      });
+      this.pathLine = null;
+    }
+    if (pts.length < 2) return;
+    const geometry = new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(p.x, p.y, p.z)));
+    const keyPts = (anim?.position ?? []).map((k) => new THREE.Vector3(k.value.x, k.value.y, k.value.z));
+    const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0xffd25a, depthTest: false, transparent: true, opacity: 0.9 }));
+    line.renderOrder = 10;
+    line.userData.isObjectPath = true;
+    const dots = new THREE.Points(
+      new THREE.BufferGeometry().setFromPoints(keyPts),
+      new THREE.PointsMaterial({ color: 0xffd25a, size: 8, sizeAttenuation: false, depthTest: false }),
+    );
+    dots.renderOrder = 10;
+    line.add(dots);
+    this.pathLine = line;
+    this.helpersGroup.add(line);
   }
 
   /** Screens: visible projection receivers and LED walls. */
@@ -1497,6 +1634,7 @@ export class SceneEngine {
     const hasVideo = this.liveLayers.some((l) => l.layer.media.kind === 'video');
     const key = [
       this.syncRevision,
+      this.animSignature,
       mediaTextureCache.version,
       outputWindows.list().length,
       getDeviceProfile(),
@@ -1567,6 +1705,19 @@ export class SceneEngine {
     return this.activeProjectors.slice(0, 4);
   }
 
+  /** v10: warped grid lines (raster UV) for output overlays while the Warp tab is open. */
+  warpOverlay(projectorId: string): { x: number; y: number }[][] | null {
+    if (!this.warpEditorOpen) return null;
+    const warp = this.allProjectors.find((p) => p.id === projectorId)?.warp;
+    return warp?.mode === 'grid' ? gridLinePolylines(warp.grid) : null;
+  }
+
+  private gridTexturesFor(projectors: ProjectorConfig[]): (THREE.Texture | null)[] {
+    if (!this.renderer) return [];
+    this.gridMaps ??= new GridWarpMaps(this.renderer);
+    return this.gridMaps.texturesFor(projectors);
+  }
+
   private prepareFeedMaterial(
     material: THREE.ShaderMaterial,
     projectors: ProjectorConfig[],
@@ -1582,6 +1733,7 @@ export class SceneEngine {
       false,
       false,
       withFeeds ? this.feedTexturesFor(projectors) : [],
+      this.gridTexturesFor(projectors),
     );
     applyAdvancedBlendUniforms(material, this.blendSettings, this.maxOverlap, 'normal');
     material.uniforms.depthMapSize.value.set(this.currentDepthResolution, this.currentDepthResolution);
@@ -1589,7 +1741,7 @@ export class SceneEngine {
 
   private renderRasterPreviews(): void {
     if (!this.renderer) return;
-    if (!this.rasterPreviewPanelVisible && !this.panes.needsFeeds) {
+    if (!this.rasterPreviewPanelVisible && !this.panes.needsFeeds && !this.warpEditorOpen) {
       if (this.rasterPreviewWasVisible) this.feedPass.releaseTargets();
       this.rasterPreviewWasVisible = false;
       return;
@@ -1824,38 +1976,51 @@ export class SceneEngine {
 
   /** v2: raster-UV points (0–1, bottom-left) of the calculation target's four corners. */
   projectTargetCornersToRaster(projectorId: string): ({ x: number; y: number } | null)[] | null {
+    const pts = this.projectTargetGridToRaster(projectorId, 2, 2);
+    // Lattice order (row-major, bottom row first) → corner order BL, BR, TR, TL.
+    return pts ? [pts[0], pts[1], pts[3], pts[2]] : null;
+  }
+
+  /**
+   * v10: the calculation target sampled on a cols × rows lattice (row-major, row 0 at
+   * the bottom) and projected into this projector's raster UV. Columns run left→right
+   * as the projector sees them, so a fitted warp is never mirrored. null entries are
+   * behind the projector.
+   */
+  projectTargetGridToRaster(projectorId: string, cols: number, rows: number): ({ x: number; y: number } | null)[] | null {
     const projector = this.allProjectors.find((p) => p.id === projectorId);
     const target = getCalculationTargetObject(this.sceneObjects, this.calculationTargetId);
-    if (!projector || !target) return null;
+    if (!projector || !target || cols < 2 || rows < 2) return null;
     const world = objectWorldMatrix(target.transform);
-    const local: THREE.Vector3[] = [];
+    let at: (u: number, v: number) => THREE.Vector3;
     if (target.type === 'curvedScreen' && target.curved) {
       const { radius, arcAngleDeg, height } = target.curved;
       const half = THREE.MathUtils.degToRad(arcAngleDeg) / 2;
       // Cylinder geometry azimuth: x = r·sin(θ), z = r·cos(θ).
-      const pt = (theta: number, y: number) =>
-        new THREE.Vector3(radius * Math.sin(theta), y, radius * Math.cos(theta));
-      local.push(pt(-half, -height / 2), pt(half, -height / 2), pt(half, height / 2), pt(-half, height / 2));
+      at = (u, v) => {
+        const theta = -half + u * 2 * half;
+        return new THREE.Vector3(radius * Math.sin(theta), (v - 0.5) * height, radius * Math.cos(theta));
+      };
     } else {
-      const w = target.dimensions.width / 2;
-      const h = target.dimensions.height / 2;
-      local.push(
-        new THREE.Vector3(-w, -h, 0),
-        new THREE.Vector3(w, -h, 0),
-        new THREE.Vector3(w, h, 0),
-        new THREE.Vector3(-w, h, 0),
-      );
+      const { width, height } = target.dimensions;
+      at = (u, v) => new THREE.Vector3((u - 0.5) * width, (v - 0.5) * height, 0);
     }
     const vp = getProjectorViewProjectionMatrix(projector.optics, getProjectorWorldMatrix(projector));
-    const pts = local.map((p) => {
+    const project = (u: number, v: number) => {
+      const p = at(u, v);
       const clip = new THREE.Vector4(p.x, p.y, p.z, 1).applyMatrix4(world).applyMatrix4(vp);
       if (clip.w <= 1e-6) return null;
       return { x: clip.x / clip.w * 0.5 + 0.5, y: clip.y / clip.w * 0.5 + 0.5 };
-    });
-    // Order corners left→right as seen by the projector so the warp is not mirrored.
-    if (pts.every((p) => p !== null)) {
-      const [a, b] = [pts[0]!, pts[1]!];
-      if (a.x > b.x) return [pts[1], pts[0], pts[3], pts[2]];
+    };
+    const left = project(0, 0);
+    const right = project(1, 0);
+    const flip = !!left && !!right && left.x > right.x;
+    const pts: ({ x: number; y: number } | null)[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const u = c / (cols - 1);
+        pts.push(project(flip ? 1 - u : u, r / (rows - 1)));
+      }
     }
     return pts;
   }
@@ -1913,6 +2078,8 @@ export class SceneEngine {
     this.mediaSync.dispose();
     this.transportUnsub();
     this.feedPass.dispose();
+    this.gridMaps?.dispose();
+    this.gridMaps = null;
     outputWindows.setFrameDriver(null);
     for (const id of [...this.outputTargets.keys()]) this.disposeOutputSlot(id);
     this.depthPass?.dispose();
